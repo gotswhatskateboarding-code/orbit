@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>Orbit</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Orbit">
+<meta name="theme-color" content="#06080c">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" type="image/png" href="icon-192.png">
+<style>
+  :root { color-scheme: dark; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  html, body { margin: 0; height: 100%; background: #06080c; color: #e6edf6; -webkit-text-size-adjust: 100%; }
+  body { display: flex; align-items: center; justify-content: center; box-sizing: border-box;
+    padding: max(16px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+    background: radial-gradient(ellipse at 70% 20%, #11213a, #06080c 70%); }
+  main { width: min(420px, 100%); text-align: center; }
+  img { width: 76px; height: 76px; border-radius: 18px; box-shadow: 0 6px 22px #0009; }
+  h1 { margin: 12px 0 4px; font-size: 34px; letter-spacing: .02em; font-weight: 800; color: #38bdf8; }
+  p { margin: 8px 0; color: #9fb0c6; font-size: 15px; line-height: 1.4; }
+  form { display: flex; gap: 8px; margin: 18px 0 6px; }
+  input { flex: 1; min-width: 0; box-sizing: border-box; height: 48px; padding: 0 14px; border: 1px solid #ffffff30; border-radius: 12px;
+    background: #0e1624; color: #e6edf6; font: 600 17px system-ui, sans-serif; }
+  input:focus { outline: 2px solid #38bdf8; outline-offset: 2px; }
+  button { height: 48px; padding: 0 22px; border: 0; border-radius: 12px; background: #38bdf8; color: #04141f; font: 800 17px system-ui, sans-serif; cursor: pointer; }
+  button:disabled { opacity: .55; }
+  #msg { min-height: 1.4em; font-weight: 600; }
+  #msg.bad { color: #fb923c; }
+  .bar { height: 6px; border-radius: 3px; background: #ffffff18; overflow: hidden; margin-top: 10px; display: none; }
+  .bar i { display: block; height: 100%; width: 0; background: #38bdf8; transition: width .15s; }
+  a.small { color: #6b7f99; font-size: 13px; cursor: pointer; text-decoration: underline; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <img src="icon-192.png" alt="">
+  <h1>Orbit</h1>
+  <div id="lock" hidden>
+    <p>This copy is private. Enter the password once on this device; after that Orbit opens by itself and works offline.</p>
+    <form id="f" autocomplete="off">
+      <input id="pw" type="password" placeholder="Password" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Password">
+      <button id="go" type="submit">Open</button>
+    </form>
+  </div>
+  <div class="bar" id="bar"><i id="fill"></i></div>
+  <p id="msg"></p>
+  <p><a class="small" id="forget" hidden>Lock and forget on this device</a></p>
+</main>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var msg = $('msg'), lock = $('lock'), bar = $('bar'), fill = $('fill');
+  var subtle = window.crypto && window.crypto.subtle;
+  var enc = new TextEncoder();
+  var LABEL = enc.encode('orbit-app');
+  var APP = './app/';
+
+  function say(t, bad) { msg.textContent = t || ''; msg.className = bad ? 'bad' : ''; }
+  function progress(f) { bar.style.display = f == null ? 'none' : 'block'; if (f != null) fill.style.width = Math.round(f * 100) + '%'; }
+  function norm(p) { return p.replace(/[\s-]/g, '').toLowerCase(); }
+  function b64(u8) { var s = ''; for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s); }
+  function unb64(s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+
+  async function fetchBlob(onProgress) {
+    var r = await fetch('app.bin', { cache: 'no-cache' });
+    if (!r.ok) throw new Error('download failed (' + r.status + ')');
+    var total = +r.headers.get('content-length') || 0, reader = r.body.getReader(), chunks = [], got = 0;
+    for (;;) {
+      var d = await reader.read();
+      if (d.done) break;
+      chunks.push(d.value); got += d.value.length;
+      if (total) onProgress(got / total * 0.7);
+    }
+    var out = new Uint8Array(got), o = 0;
+    chunks.forEach(function (c) { out.set(c, o); o += c.length; });
+    return out;
+  }
+
+  async function deriveKey(password, salt, iter) {
+    var base = await subtle.importKey('raw', enc.encode(norm(password)), 'PBKDF2', false, ['deriveKey']);
+    return subtle.deriveKey({ name: 'PBKDF2', salt: salt, iterations: iter, hash: 'SHA-256' }, base,
+      { name: 'AES-GCM', length: 256 }, true, ['decrypt']);
+  }
+
+  function parseHead(blob) {
+    var magic = String.fromCharCode(blob[0], blob[1], blob[2], blob[3]);
+    if (magic !== 'OBT1') throw new Error('bad bundle');
+    var dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    return { iter: dv.getUint32(4, true), salt: blob.subarray(8, 24), iv: blob.subarray(24, 36), ct: blob.subarray(36) };
+  }
+
+  async function gunzip(buf) {
+    var s = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Uint8Array(await new Response(s).arrayBuffer());
+  }
+
+  // Decrypt with an AES key, unpack and store every file where sw.js serves it.
+  async function install(blob, key, version, onProgress) {
+    var h = parseHead(blob), plain;
+    try {
+      plain = await subtle.decrypt({ name: 'AES-GCM', iv: h.iv, additionalData: LABEL }, key, h.ct);
+    } catch (e) { var err = new Error('wrong'); err.wrong = true; throw err; }
+    onProgress(0.8);
+    var box = await gunzip(new Uint8Array(plain));
+    var dv = new DataView(box.buffer, box.byteOffset, box.byteLength);
+    var hl = dv.getUint32(0, true);
+    var entries = JSON.parse(new TextDecoder().decode(box.subarray(4, 4 + hl)));
+    var base = 4 + hl;
+    var name = 'orbit-app-' + version;
+    var cache = await caches.open(name);
+    var root = new URL(APP, location.href).href;
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i];
+      var body = box.slice(base + e.o, base + e.o + e.n);
+      await cache.put(root + e.p, new Response(body, { status: 200, headers: { 'Content-Type': e.t, 'Content-Length': String(e.n) } }));
+      if (i % 8 === 0) onProgress(0.8 + 0.2 * i / entries.length);
+    }
+    var keys = await caches.keys();
+    await Promise.all(keys.filter(function (k) { return k.indexOf('orbit-app-') === 0 && k !== name; })
+      .map(function (k) { return caches.delete(k); }));
+    localStorage.setItem('orbit.v', version);
+  }
+
+  async function haveApp() {
+    var keys = await caches.keys();
+    return localStorage.getItem('orbit.k') && keys.some(function (k) { return k.indexOf('orbit-app-') === 0; });
+  }
+
+  function openApp() { say('Opening…'); location.replace(APP); }
+
+  async function remoteVersion() {
+    var ctl = new AbortController(), t = setTimeout(function () { ctl.abort(); }, 3000);
+    try {
+      var r = await fetch('version.txt?' + Date.now(), { cache: 'no-store', signal: ctl.signal });
+      if (!r.ok) return null;
+      return (await r.text()).trim();
+    } catch (e) { return null; } finally { clearTimeout(t); }
+  }
+
+  async function update(version) {
+    say('Updating Orbit…'); progress(0);
+    try {
+      var key = await subtle.importKey('raw', unb64(localStorage.getItem('orbit.k')), { name: 'AES-GCM' }, false, ['decrypt']);
+      var blob = await fetchBlob(progress);
+      await install(blob, key, version, progress);
+      progress(1);
+      return true;
+    } catch (e) {
+      progress(null);
+      if (e.wrong) { localStorage.removeItem('orbit.k'); return false; }
+      return true; // network trouble: keep running the copy already stored
+    }
+  }
+
+  async function unlock(password) {
+    progress(0.02); say('Downloading…');
+    var blob = await fetchBlob(progress);
+    var h = parseHead(blob);
+    say('Checking password…');
+    await new Promise(function (r) { setTimeout(r, 30); });
+    var key = await deriveKey(password, h.salt, h.iter);
+    progress(0.72); say('Unlocking…');
+    var version = (await remoteVersion()) || 'x' + Date.now();
+    await install(blob, key, version, progress);
+    var raw = new Uint8Array(await subtle.exportKey('raw', key));
+    localStorage.setItem('orbit.k', b64(raw));
+    progress(1);
+  }
+
+  async function start() {
+    if (!subtle || !('serviceWorker' in navigator) || typeof DecompressionStream === 'undefined') {
+      say('This browser cannot unlock Orbit. Use a current Safari or Chrome over https.', true);
+      return;
+    }
+    try { await navigator.serviceWorker.register('sw.js'); await navigator.serviceWorker.ready; }
+    catch (e) { say('Could not start the offline engine: ' + e.message, true); return; }
+
+    $('forget').onclick = async function () {
+      localStorage.removeItem('orbit.k'); localStorage.removeItem('orbit.v');
+      (await caches.keys()).filter(function (k) { return k.indexOf('orbit-app-') === 0; }).forEach(function (k) { caches.delete(k); });
+      location.reload();
+    };
+
+    if (await haveApp()) {
+      $('forget').hidden = false;
+      var rv = await remoteVersion();
+      if (rv && rv !== localStorage.getItem('orbit.v')) {
+        if (!(await update(rv))) { say('Password changed. Enter the new one.', true); showLock(); return; }
+      }
+      openApp();
+      return;
+    }
+    showLock();
+  }
+
+  function showLock() {
+    progress(null);
+    lock.hidden = false;
+    $('pw').focus();
+    $('f').onsubmit = async function (ev) {
+      ev.preventDefault();
+      var pw = $('pw').value;
+      if (!pw) return;
+      $('go').disabled = true; $('pw').disabled = true;
+      try {
+        await unlock(pw);
+        openApp();
+      } catch (e) {
+        progress(null);
+        $('go').disabled = false; $('pw').disabled = false; $('pw').value = ''; $('pw').focus();
+        say(e.wrong ? 'Wrong password.' : 'Could not unlock: ' + e.message, true);
+      }
+    };
+  }
+
+  start();
+})();
+</script>
+</body>
+</html>
